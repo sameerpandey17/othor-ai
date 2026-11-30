@@ -47,18 +47,26 @@ def _doctor() -> ModuleType:
 
 
 @pytest.fixture
-def doctor(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+def doctor(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
     """A machine where everything passes: tools installed, daemon up, macOS, ports free."""
     mod = _doctor()
     for var, _, _ in mod.PORTS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv("WSL_INTEROP", raising=False)
     monkeypatch.setattr(mod, "OS", "darwin")
+    monkeypatch.setattr(mod, "ENV_FILE", tmp_path / ".env")
     monkeypatch.setattr(mod, "wsl_kind", lambda: "")
     monkeypatch.setattr(mod.shutil, "which", TOOLS.get)
     fake_run(monkeypatch, mod, VERSIONS)
     monkeypatch.setattr(mod, "port_free", lambda port: True)
     return mod
+
+
+def write_env(mod: ModuleType, content: str | bytes) -> None:
+    if isinstance(content, bytes):
+        mod.ENV_FILE.write_bytes(content)
+    else:
+        mod.ENV_FILE.write_text(content, encoding="utf-8")
 
 
 def fake_run(
@@ -299,3 +307,151 @@ def test_make_doctor_target_has_help() -> None:
     text = (ROOT / "Makefile").read_text()
     assert "\ndoctor:  ## " in text
     assert "scripts/doctor.py" in text
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (b"OTHOR_APP_PORT=8080\n", {"OTHOR_APP_PORT": ("8080", 1)}),  # Compose gives 8080
+        (b"export OTHOR_APP_PORT=8080\n", {"OTHOR_APP_PORT": ("8080", 1)}),  # Compose gives 8080
+        (b'OTHOR_APP_PORT="8080"\n', {"OTHOR_APP_PORT": ("8080", 1)}),  # Compose gives 8080
+        (b"OTHOR_APP_PORT='8080'\n", {"OTHOR_APP_PORT": ("8080", 1)}),  # Compose gives 8080
+        (b"OTHOR_APP_PORT=8080 # why\n", {"OTHOR_APP_PORT": ("8080", 1)}),  # Compose gives 8080
+        (b'OTHOR_APP_PORT="8080" # why\n', {"OTHOR_APP_PORT": ("8080", 1)}),  # Compose gives 8080
+        (b"OTHOR_APP_PORT = 8080\n", {"OTHOR_APP_PORT": ("8080", 1)}),  # Compose gives 8080
+        (b"  OTHOR_APP_PORT=8080\n", {"OTHOR_APP_PORT": ("8080", 1)}),  # Compose gives 8080
+        (b"OTHOR_APP_PORT=8080   \n", {"OTHOR_APP_PORT": ("8080", 1)}),  # Compose gives 8080
+        (b"OTHOR_APP_PORT=8080\r\n", {"OTHOR_APP_PORT": ("8080", 1)}),  # Compose gives 8080 (CRLF)
+        # Compose gives 8080 (BOM)
+        (b"\xef\xbb\xbfOTHOR_APP_PORT=8080\n", {"OTHOR_APP_PORT": ("8080", 1)}),
+        (b"OTHOR_APP_PORT=\n", {"OTHOR_APP_PORT": ("", 1)}),  # Compose: empty -> default
+        (b"# OTHOR_APP_PORT=8080\n", {}),  # Compose: not set
+        (b"OTHOR_APP_PORT\n", {}),  # Compose: not set
+        (None, {}),  # Compose: not set (missing file)
+        # Duplicate keys: last wins, line 2
+        (b"OTHOR_APP_PORT=1111\nOTHOR_APP_PORT=2222\n", {"OTHOR_APP_PORT": ("2222", 2)}),
+    ],
+)
+def test_read_env_file_matches_compose(
+    doctor: ModuleType, raw: bytes | None, expected: dict[str, tuple[str, int]]
+) -> None:
+    if raw is not None:
+        write_env(doctor, raw)
+    assert doctor.read_env_file(doctor.ENV_FILE) == expected
+
+
+@pytest.mark.parametrize(
+    ("env_text", "shell_val", "expected_port", "expected_line"),
+    [
+        (
+            "OTHOR_APP_PORT=9000\n",
+            None,
+            9000,
+            "✓ Port 9000 (OTHOR_APP_PORT in .env) free for the app",
+        ),
+        ("OTHOR_APP_PORT=9000\n", "9001", 9001, "✓ Port 9001 (OTHOR_APP_PORT) free for the app"),
+        ("OTHOR_APP_PORT=9000\n", "", 8000, "✓ Port 8000 free for the app"),
+        ("OTHOR_APP_PORT=\n", None, 8000, "✓ Port 8000 free for the app"),
+    ],
+)
+def test_env_precedence(
+    doctor: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    env_text: str,
+    shell_val: str | None,
+    expected_port: int,
+    expected_line: str,
+) -> None:
+    write_env(doctor, env_text)
+    if shell_val is not None:
+        monkeypatch.setenv("OTHOR_APP_PORT", shell_val)
+    checked: list[int] = []
+
+    def port_free(port: int) -> bool:
+        checked.append(port)
+        return True
+
+    monkeypatch.setattr(doctor, "port_free", port_free)
+    out = lines(doctor)
+    assert checked[0] == expected_port
+    assert expected_line in out
+
+
+def test_env_reference_is_skipped(doctor: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_env(doctor, "OTHOR_APP_PORT=${OTHER_PORT}\n")
+    checked: list[int] = []
+
+    def port_free(port: int) -> bool:
+        checked.append(port)
+        return True
+
+    monkeypatch.setattr(doctor, "port_free", port_free)
+    out = lines(doctor)
+    assert checked == [8026, 1026, 5442, 5443, 3307]
+    assert not any(line.startswith("✗") for line in out)
+    assert doctor.main() == 0
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "65536"])
+def test_bad_env_file_port_names_line(doctor: ModuleType, bad: str) -> None:
+    write_env(doctor, f"# comment\n\nOTHOR_APP_PORT={bad}\n")
+    out = "\n".join(lines(doctor))
+    assert "isn't a port number" in out
+    assert "line 3" in out
+    assert doctor.main() == 1
+
+
+def test_taken_port_from_env_file_points_to_line(
+    doctor: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_env(doctor, "OTHOR_APP_PORT=8080\n")
+    monkeypatch.setattr(doctor, "port_free", lambda port: port != 8080)
+    out = lines(doctor)
+    i = out.index(
+        "✗ Port 8080 (OTHOR_APP_PORT in .env) is taken. Free it, or change line 1 of .env to:"
+    )
+    assert out[i + 1] == "    OTHOR_APP_PORT=8160"
+
+
+def test_duplicate_port_across_file_and_shell(
+    doctor: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_env(doctor, "OTHOR_APP_PORT=9000\n")
+    monkeypatch.setenv("OTHOR_MAILPIT_PORT", "9000")
+    assert "is set twice" in "\n".join(lines(doctor))
+    assert doctor.main() == 1
+
+
+def test_unreadable_env_file_reports_failure(doctor: ModuleType) -> None:
+    write_env(doctor, b"\xff\xff")
+    out = lines(doctor)
+    assert any(line.startswith("✗ Can't read .env") for line in out)
+    assert doctor.main() == 1
+
+
+def test_env_file_defaults_to_repo_root() -> None:
+    assert _doctor().ENV_FILE == ROOT / ".env"
+
+
+def test_help_lists_ports_and_skips_checks(
+    doctor: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(doctor, "checks", lambda: pytest.fail("checks() should not run on --help"))
+    with pytest.raises(SystemExit) as exc:
+        doctor.main(["--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    for var, default, _ in doctor.PORTS:
+        assert var in out
+        assert str(default) in out
+
+
+def test_unknown_flag_exits_two_without_running_checks(
+    doctor: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        doctor, "checks", lambda: pytest.fail("checks() should not run on bad usage")
+    )
+    with pytest.raises(SystemExit) as exc:
+        doctor.main(["--bogus-flag"])
+    assert exc.value.code == 2

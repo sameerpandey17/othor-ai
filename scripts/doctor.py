@@ -11,6 +11,7 @@ Standard library only and no network calls, so it runs before anything is instal
 
 from __future__ import annotations
 
+import argparse
 import io
 import os
 import platform
@@ -21,8 +22,10 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 OS = sys.platform  # "darwin", "linux" or "win32"; a name the tests can swap
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"  # next to compose; tests swap it
 
 # (override variable, default host port, what listens there), as in docker-compose.yml
 PORTS = (
@@ -149,18 +152,77 @@ def port_free(port: int) -> bool:
     return True
 
 
-def check_port(var: str, default: int, what: str, taken: set[int]) -> Result:
-    raw = os.environ.get(var, "").strip()
+def clean_value(text: str) -> str:
+    """Strip whitespace, matching quotes, or unquoted `#` comments, as Docker Compose does."""
+    value = text.strip()
+    if value and value[0] in ("'", '"'):
+        end = value.find(value[0], 1)
+        return value[1:end] if end != -1 else value[1:]
+    return value.split(" #", 1)[0].strip()
+
+
+def read_env_file(path: Path) -> dict[str, tuple[str, int]]:
+    """Read key=(value, line_number) pairs from `.env`; missing file means `{}`."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return {}
+    values: dict[str, tuple[str, int]] = {}
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        raw_key, raw_val = stripped.split("=", 1)
+        key = raw_key.strip()
+        if key.startswith("export "):
+            key = key[len("export ") :].strip()
+        if key:
+            values[key] = (clean_value(raw_val), lineno)
+    return values
+
+
+def port_setting(var: str, from_file: dict[str, tuple[str, int]]) -> tuple[str, str, int]:
+    """Return `(text, where, line)`: shell wins (even if empty), then `.env`, then default."""
+    if var in os.environ:
+        raw = os.environ[var].strip()
+        return (raw, "shell", 0) if raw else ("", "", 0)
+    if var in from_file:
+        raw, line = from_file[var]
+        raw = raw.strip()
+        return (raw, "file", line) if raw else ("", "", 0)
+    return ("", "", 0)
+
+
+def check_port(
+    var: str, default: int, what: str, taken: set[int], from_file: dict[str, tuple[str, int]]
+) -> Result:
+    raw, where, line = port_setting(var, from_file)
+    if where == "file" and "$" in raw:
+        return Result(True, f"{var} in .env uses a ${{...}} reference; not checked.")
     if raw and not (raw.isdigit() and 1 <= int(raw) <= 65535):
+        if where == "file":
+            return Result(
+                False,
+                f"{var}={raw!r} (.env line {line}) isn't a port number.",
+                f"Change line {line} of .env to a number from 1 to 65535.",
+            )
         return Result(False, f"{var}={raw!r} isn't a port number.", f"export {var}=<1-65535>")
     port = int(raw) if raw else default
-    label = f"Port {port}" + (f" ({var})" if raw else "")
+    suffix = f" ({var})" if where == "shell" else (f" ({var} in .env)" if where == "file" else "")
+    label = f"Port {port}{suffix}"
     if port in taken:
         return Result(False, f"{label} is set twice.", f"Give {var} a port no other variable uses.")
     taken.add(port)
     if port_free(port):
         return Result(True, f"{label} free for {what}")
     spare = next((p for p in range(port + 80, port + 180) if port_free(p)), port + 80)
+    if where == "file":
+        return Result(
+            False,
+            f"{label} is taken. Free it, or change line {line} of .env to:",
+            f"{var}={spare}",
+            True,
+        )
     return Result(False, f"{label} is taken. Free it, or run:", f"{var}={spare} make demo", True)
 
 
@@ -170,8 +232,19 @@ def checks() -> list[Result]:
     results.append(check_tool("uv", "curl -LsSf https://astral.sh/uv/install.sh | sh"))
     make_fix = "xcode-select --install" if OS == "darwin" else "sudo apt install make"
     results.append(check_tool("make", make_fix))
+    try:
+        from_file = read_env_file(ENV_FILE)
+    except (OSError, UnicodeDecodeError) as exc:
+        results.append(
+            Result(
+                False,
+                f"Can't read .env: {type(exc).__name__}.",
+                "Check the file's permissions and that it is saved as UTF-8.",
+            )
+        )
+        from_file = {}
     taken: set[int] = set()
-    results += [check_port(var, default, what, taken) for var, default, what in PORTS]
+    results += [check_port(var, default, what, taken, from_file) for var, default, what in PORTS]
     return results
 
 
@@ -190,13 +263,36 @@ def report(results: Sequence[Result]) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
+def parse_args(argv: Sequence[str]) -> argparse.Namespace:
+    """Parse CLI options (`--help` only); runs before any machine check."""
+    ports = "\n".join(f"  {var:<20} {default:<5} {what}" for var, default, what in PORTS)
+    epilog = (
+        "Port overrides (docker-compose.yml):\n"
+        f"{ports}\n\n"
+        "Set any variable in your shell or in .env (your shell wins, even if empty).\n"
+        "An empty value uses the default port.\n\n"
+        "Exit codes:\n"
+        "  0  all checks passed\n"
+        "  1  one or more problems found\n"
+        "  2  invalid usage"
+    )
+    parser = argparse.ArgumentParser(
+        prog="doctor.py",
+        description="Check Docker, Compose v2, uv, make, WSL 2, and the six host ports before `make demo`.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=epilog,
+    )
+    return parser.parse_args(list(argv))
+
+
+def main(argv: Sequence[str] = ()) -> int:
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(encoding="utf-8")  # PowerShell's code page can't print ✓ or ✗
+    parse_args(argv)
     results = checks()
     print(report(results))
     return 0 if all(r.ok for r in results) else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
